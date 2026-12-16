@@ -1,100 +1,96 @@
-# SchoolSync: starter repository
+# SchoolSync: Schema Registry & Clean-Table Service
 
-This is the starting point for the SchoolSync take-home assignment. Read the assignment brief (the PDF that came with this) first. This README covers what's in the repository and how to load the data.
+SchoolSync validates AI-generated schema suggestions against raw JSONB rows, stores approved schemas as immutable versions, materializes typed clean tables in PostgreSQL 16, checks join safety against double-counting, and supports zero-downtime version activation and rollback.
 
-To start: put this folder in a new Git repository and commit it unchanged to `main`. Do your work on a branch and open a pull request into `main` (see "What to submit" in the brief).
+## Prerequisites
 
-Replace this README with your own when you submit: a new teammate should be able to set up and run your service from it.
+- Python 3.11+
+- PostgreSQL 16 (running locally with an application database and a test database)
+- No Docker required
 
-## What's here
+## Configuration
 
-```
-schoolsync-assignment/
-├── README.md            this file
-├── .env.example         DATABASE_URL, TEST_DATABASE_URL and BASE_URL
-├── Makefile             empty targets: setup, migrate, seed, run, test
-├── openapi.yaml         the API you must build (paths and shapes are fixed)
-├── seed/
-│   ├── green_valley.sql.gz       term 1 raw rows for Green Valley Schools
-│   ├── sunrise.sql.gz            term 1 raw rows for Sunrise Academy
-│   ├── term_2/green_valley.sql.gz  new rows that arrive in term 2
-│   ├── load_seed.py              creates raw_records and loads the files
-│   └── tenants.json              API key for each school group
-├── suggestions/
-│   ├── term_1/          one AI suggestion per table, some wrong on purpose
-│   └── term_2/          next term's suggestions, after the schools change their files
-└── tests/public/        22 tests you can run against your running service
-```
-
-## You need
-
-- Python 3.11 or later
-- PostgreSQL 16, running locally, with an empty database for the service and another for your tests
-- No Docker
-
-## Load the data
+Copy `.env.example` to `.env` and adjust if needed:
 
 ```bash
-python -m venv .venv && source .venv/bin/activate
-pip install "psycopg[binary]>=3.1"
-export DATABASE_URL=postgresql://schoolsync:schoolsync@localhost:5432/schoolsync
-python seed/load_seed.py
+cp .env.example .env
 ```
 
-This creates `raw_records` (the table described in the brief) and loads about 3,71,000 rows. Running it again replaces the same files rather than duplicating them. Don't change `raw_records` or the loader; your service reads `raw_records` and creates its own tables.
+Environment variables:
 
-| School group | Table | Rows (term 1) | Source files |
-| --- | --- | ---: | --- |
-| green_valley | students | 2,001 | gv_students_2026.xlsx |
-| green_valley | classes | 40 | gv_classes.csv |
-| green_valley | attendance | 2,50,000 | gv_attendance_term1.csv |
-| green_valley | exam_marks | 20,000 | gv_marks_term1.xlsx |
-| sunrise | students | 720 | Sunrise Student List.xlsx |
-| sunrise | classes | 14 | sunrise_classes.csv |
-| sunrise | attendance | 90,000 | Sunrise Attendance Jun-Nov.csv |
-| sunrise | exam_marks | 8,640 | Sunrise Results.xlsx |
+- `DATABASE_URL` — PostgreSQL connection string for the service and `seed/load_seed.py`
+- `TEST_DATABASE_URL` — PostgreSQL connection string for integration tests
+- `BASE_URL` — Base URL where the running service is reachable (default `http://localhost:8000`)
 
-Every value in `row_data` is a string, exactly as the school sent it. Look at the data before you trust any suggestion:
+Tenant API keys are loaded from `seed/tenants.json` (override with `TENANTS_FILE`).
 
-```sql
-SELECT source_row, row_data FROM raw_records
-WHERE tenant_id = 'green_valley' AND dataset = 'exam_marks' ORDER BY source_row LIMIT 5;
+## Quick Start
+
+```bash
+make setup
+make migrate
+make seed
+make run
 ```
 
-### Term 2
+In another terminal, run all tests (unit, DB integration, and the 22 public tests):
 
-Later in the year, Green Valley sends more files: Term 2 exam marks (some with half marks, such as `78.5`) and a list of new admissions with a new `House` column. Load them when you're ready to work on term 2:
+```bash
+make test
+```
+
+On Windows without `make`, run the equivalent commands using `.venv\Scripts\python.exe`:
+
+```powershell
+py -3.11 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt -e .
+.\.venv\Scripts\python.exe -m alembic upgrade head
+.\.venv\Scripts\python.exe seed\load_seed.py
+.\.venv\Scripts\python.exe -m uvicorn schoolsync.main:app --host 0.0.0.0 --port 8000
+```
+
+### Term 2 Workflow
+
+After Term 1 tests pass, load Term 2 raw rows and run the test suite again:
 
 ```bash
 python seed/load_seed.py --term 2
+make test
 ```
 
-The new rows join the same tables (`exam_marks` and `students`). Then try the suggestions in `suggestions/term_2/`.
+## Architecture Overview
 
-## API keys
-
-`seed/tenants.json` maps each API key to its school group. Send the key in the `X-Api-Key` header:
-
-```bash
-curl -s -X POST http://localhost:8000/v1/tenants/green_valley/suggestions \
-  -H "X-Api-Key: gv_live_7f3a9c51e2" -H "Content-Type: application/json" \
-  -d @suggestions/term_1/green_valley_exam_marks.json
+```text
+src/schoolsync/
+├── config.py              # Pydantic settings from env / .env
+├── logging.py             # Structured JSON logging with request_id & tenant_id
+├── main.py                # FastAPI app factory & lifespan pool/worker management
+├── api/
+│   ├── deps.py            # Request context middleware, DB pool dependency, X-Api-Key tenant isolation
+│   ├── problems.py        # RFC 9457 application/problem+json handlers
+│   └── routes.py          # Versioned HTTP endpoints (/v1/tenants/{tenant}/...)
+├── domain/                # Pure Python business rules (no DB dependency)
+│   ├── models.py          # Schemas, enums, ColumnSpec & Approval override validation
+│   ├── casting.py         # Trimming, empty_values, strict integer/decimal/boolean/date casting
+│   ├── checks.py          # Column & table validation checks + decision policy
+│   └── versioning.py      # Immutable version equality & change_type classification
+└── db/                    # PostgreSQL persistence & bulk execution
+    ├── pool.py            # psycopg3 ConnectionPool
+    ├── repository.py      # Metadata queries, advisory-locked version saves, keyset pagination
+    ├── builder.py         # Background build worker using psycopg COPY + atomic pointer swap
+    ├── joins.py           # Set-based SQL join safety & cardinality analysis
+    └── bonus.py           # Zero-downtime activate & rollback with row-loss & sum invariants
 ```
 
-## Public tests
+## API Endpoints
 
-The public tests call your running service over HTTP. Some of them add small datasets of their own to `raw_records` (their names start with `zz_`), so point `DATABASE_URL` at the database your service uses.
+All endpoints require `X-Api-Key` and live under `/v1/tenants/{tenant}`:
 
-```bash
-pip install -r tests/public/requirements.txt
-make run   # in another terminal
-BASE_URL=http://localhost:8000 DATABASE_URL=$DATABASE_URL pytest tests/public -v
-```
-
-- Tests marked `term1` check exact numbers from the term 1 data. They're skipped once term 2 is loaded.
-- Tests marked `term2` run only after `python seed/load_seed.py --term 2`.
-- The tests can be run again and again: saving the same design twice returns the same version.
-
-So the full cycle is: load term 1, run the tests, load term 2, run them again. We run the same cycle, with many more tests, when we review your work.
-
-Don't change the public tests. Write your own unit and database tests too; `make test` should run all of them.
+- `POST /suggestions` — Evaluate an AI suggestion against raw rows; auto-save if `approved`
+- `GET /suggestions/{suggestion_id}` — Fetch suggestion status and check results
+- `POST /suggestions/{suggestion_id}/approve` — Apply human overrides, re-verify data checks, and save version
+- `GET /datasets/{dataset}/versions` & `.../versions/{version}` — Inspect immutable versions and diffs
+- `POST /datasets/{dataset}/builds` & `GET /jobs/{job_id}` — Enqueue (`202`) and monitor clean-table builds
+- `GET /datasets/{dataset}/rows` & `.../rejected` — Keyset-paginated clean rows and rejected values
+- `POST /joins/check` — Evaluate join uniqueness, match rate, and double-counting risk
+- `POST /datasets/{dataset}/versions/{version}/activate` & `.../rollback` — Zero-downtime active version switching
